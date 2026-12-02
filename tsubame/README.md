@@ -382,6 +382,61 @@ Outputs: `outputs/e2_mismatched/{smoke_N,full}/`, laid out like the D2 runs,
 plus `comparison.{md,csv,json}` and `breakdown/`. Start with `comparison.md`;
 the main README explains how to read it.
 
+## Image seeds (k = 5)
+
+D1 and D2 run again under image seeds 1–4; seed 0 is the original run. Then one
+CPU job per condition sets the five runs side by side (main README, "Image
+seeds"). Pass `STS_IMAGE_SEED=N` in `-v` to run any stage of `job_d1.sh` or
+`job_d2.sh` under seed N. The stage then:
+
+* adds `--image-seed N`;
+* reads and writes seed N's own image store under the same `STS_IMAGE_DIR`, and
+  keeps caches of its own;
+* writes to `<output root>/full_seedN` (`smoke_M_seedN` in smoke mode).
+
+Leave it unset for seed 0, whose run is `full`, and keep it the same for every
+stage of one seed.
+
+Each extra seed costs what the original runs cost: D1's `imagine`, `embed` and
+`judge`, plus D2's `judge`. Each seed's full store adds ~30 GB next to seed 0's,
+so ~120 GB for seeds 1–4. The four seeds can run at the same time. Their
+stores, caches (the cache fingerprint carries the store) and output
+directories are all separate. `STS_D1_DATASETS` / `STS_D2_DATASETS` still split
+one seed over several GPUs.
+
+```bash
+py="$(command -v python)"; img=/gs/fs/tga-kiban-arase/zhu/sts/images   # D1's store root
+# 0. optional: one seed's smoke images, to look at next to seed 0's
+#    (outputs/d1_image_only/smoke_32_seed1/images_preview/ vs smoke_32/images_preview/: same pairs)
+qsub -g <group> -l <resource>=1 -v STS_PYTHON="$py",STS_IMAGE_DIR="$img",STS_IMAGE_SEED=1 tsubame/job_d1.sh imagine smoke
+# 1. images, one job per seed
+for n in 1 2 3 4; do
+  qsub -g <group> -l <resource>=1 -l h_rt=<HH:MM:SS> -v STS_PYTHON="$py",STS_IMAGE_DIR="$img",STS_IMAGE_SEED=$n tsubame/job_d1.sh imagine full
+done
+# 2. once a seed's images are done: D1 embed + judge, D2 judge (each its own job)
+for n in 1 2 3 4; do
+  v="STS_PYTHON=$py,STS_IMAGE_DIR=$img,STS_IMAGE_SEED=$n"
+  qsub -g <group> -l <resource>=1 -l h_rt=<HH:MM:SS> -v "$v" tsubame/job_d1.sh embed full
+  qsub -g <group> -l gpu_1=1 -l h_rt=<HH:MM:SS> -v "$v" tsubame/job_d1.sh judge full
+  qsub -g <group> -l gpu_1=1 -l h_rt=<HH:MM:SS> -v "$v" tsubame/job_d2.sh judge full
+done
+# 3. every seed's runs finished: one CPU job per condition, a few minutes each
+qsub -g <group> -l <cpu resource>=1 -v STS_PYTHON="$py" tsubame/job_d1.sh seeds
+qsub -g <group> -l <cpu resource>=1 -v STS_PYTHON="$py" tsubame/job_d2.sh seeds
+```
+
+To chain a seed's step 2 onto its step 1, use `id=$(qsub -terse ...)` and
+`-hold_jid "$id"`, as for D1. A seed's summary is optional:
+`STS_IMAGE_SEED=N ... job_d1.sh report full`, and the same for `job_d2.sh`.
+
+The `seeds` stage takes no mode. It reads the runs listed under `seeds:` in
+`configs/d1_image_only.yaml` / `configs/d2_text_image.yaml`, which are the
+default paths above. If a run went elsewhere (`STS_D1_OUTPUT_ROOT`, say), edit
+the list. It stops before writing anything if a prediction file is missing,
+listing each one. It also stops if a run's images came from another seed than
+the one it is listed under. Results land in `outputs/d1_image_only/seeds/` and
+`outputs/d2_text_image/seeds/`: start with `seeds.md`.
+
 ## Late fusion (LF): CPU job
 
 `job_fusion.sh` runs `python -m sts.cli fuse --config configs/late_fusion.yaml`

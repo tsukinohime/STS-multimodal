@@ -11,6 +11,10 @@
                                 --baseline outputs/text_only
     python -m sts.cli fuse     --config configs/late_fusion.yaml     # late fusion of finished runs (CPU)
     python -m sts.cli compare  --config configs/e2_mismatched.yaml   # a judge run vs the runs it controls for (CPU)
+    python -m sts.cli imagine  --config configs/d1_image_only.yaml --image-seed 1 \
+                               --output-dir outputs/d1_image_only/full_seed1     # the same stages under another image seed
+    python -m sts.cli seeds    --config configs/d1_image_only.yaml \
+                               --output-dir outputs/d1_image_only/seeds          # the k seeds' runs together (CPU)
     python -m sts.cli datasets
 
 Every run is fully described by its YAML file; the flags below only exist to
@@ -48,6 +52,9 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cache-dir", type=Path, default=None, help="override runtime.cache_dir")
     parser.add_argument("--image-dir", type=Path, default=None,
                         help="override images.store_dir (where generated images live)")
+    parser.add_argument("--image-seed", type=int, default=None,
+                        help="override images.generator.seed; each seed has an image store (and image "
+                             "caches) of its own, so give each seed its own --output-dir")
     parser.add_argument("--run-tag", default=None,
                         help="suffix for manifest/metrics/summary filenames; one per parallel job")
 
@@ -64,6 +71,7 @@ def _config_from(args: argparse.Namespace) -> ExperimentConfig:
         "data_root": args.data_root,
         "cache_dir": args.cache_dir,
         "image_dir": args.image_dir,
+        "image_seed": args.image_seed,
         "run_tag": args.run_tag,
     })
 
@@ -220,6 +228,28 @@ def command_compare(args: argparse.Namespace) -> int:
         return 2
     print("\n" + result["md"].read_text(encoding="utf-8"))
     print(f"  comparison  {result['md']}  (+ .csv, .json)\n")
+    return 0
+
+
+def command_seeds(args: argparse.Namespace) -> int:
+    """The config's runs under every image seed of `seeds:`, pair by pair (no model loaded)."""
+    from .seeds import run_seeds
+
+    config = _config_from(args)
+    if config.seeds is None:
+        _log.error("%s has no `seeds:` section.", config.source_path)
+        return 1
+    if args.bootstrap is not None:
+        config.seeds.bootstrap = args.bootstrap
+    try:
+        result = run_seeds(config)
+    except (FileNotFoundError, ValueError) as exc:
+        # A missing run, or one whose images came from another seed: the message names it.
+        _log.error("%s", exc)
+        return 2
+    print("\n" + result["md"].read_text(encoding="utf-8"))
+    print(f"  seeds        {result['md']}  (+ seeds.csv, seeds_dispersion.csv, seeds.json)")
+    print(f"  predictions  {result['predictions']}\n")
     return 0
 
 
@@ -466,6 +496,15 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--bootstrap", type=int, default=None,
                                 help="paired-bootstrap resamples per difference (overrides comparison.bootstrap)")
     compare_parser.set_defaults(func=command_compare)
+
+    seeds_parser = subparsers.add_parser(
+        "seeds", help="the config's runs under several image seeds (`seeds:`): per-seed and seed-averaged "
+                      "correlations, agreement between seeds, the across-seed sd per pair (CPU, no model loaded)"
+    )
+    _add_common(seeds_parser)
+    seeds_parser.add_argument("--bootstrap", type=int, default=None,
+                              help="paired-bootstrap resamples per difference (overrides seeds.bootstrap)")
+    seeds_parser.set_defaults(func=command_seeds)
 
     datasets_parser = subparsers.add_parser("datasets", help="list the registered datasets")
     datasets_parser.set_defaults(func=command_datasets)

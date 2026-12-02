@@ -133,6 +133,32 @@ def resolve_model_revision(model_id: str) -> Optional[str]:
         return None
 
 
+def check_image_provenance(config: ExperimentConfig) -> None:
+    """Refuse to resume into an output directory whose runs read another image store (another seed, say).
+
+    Resume reuses every prediction file already in ``config.output_dir`` without
+    asking which images it came from; the run manifests there record that.
+    """
+    generator = config.images.generator
+    if not (config.resume and generator is not None and config.uses_images):
+        return
+    store = sha256_obj(generator.fingerprint())[:16]
+    for path in sorted(config.output_dir.glob("manifest*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        recorded = ((payload.get("config") or {}).get("images") or {}).get("generator") or {}
+        stores = {model.get("store_hash") for model in (payload.get("models") or {}).values()} - {None}
+        if recorded.get("seed", generator.seed) != generator.seed or not stores <= {store}:
+            raise ValueError(
+                f"{config.output_dir} already holds a run with image seed {recorded.get('seed', '?')} "
+                f"({path.name}{'; image store ' + ', '.join(sorted(stores)) if stores else ''}). This run uses "
+                f"image seed {generator.seed} (image store {store}), and resume would reuse that run's "
+                "predictions: give each image seed its own --output-dir."
+            )
+
+
 @dataclass
 class Manifest:
     config: ExperimentConfig

@@ -14,6 +14,10 @@
 #   python -m sts.cli judge   --config configs/d1_image_only.yaml  # 2b. VLM judge on the two images
 #   python -m sts.cli report  --config configs/d1_image_only.yaml  # one summary for both scorers
 #
+# k = 5 image seeds: the same stages with --image-seed N (TSUBAME:
+# STS_IMAGE_SEED=N), then `seeds` (CPU) sets the five runs side by side; see
+# the `seeds:` section below.
+#
 # Datasets, splits, categories, seed, metrics, macro average and the
 # prediction schema are those of the text baselines, so
 #   python -m sts.cli breakdown --config configs/d1_image_only.yaml \
@@ -153,6 +157,30 @@ judges:
     trust_remote_code: false
     enabled: true
     notes: "D1 main scorer. Needs transformers >= 5.16 plus pillow and torchvision."
+
+# -----------------------------------------------------------------------------
+# k = 5 image seeds (sts/seeds.py). Every image of a run comes from one seed,
+# so a run is one draw of the generation noise. Seed 0 is the run above
+# (images.generator.seed); seeds 1-4 are the same stages with --image-seed N,
+# each reading and writing an image store of its own (~30 GB) and its own
+# image caches. `seeds` (CPU, no model) reads the finished runs:
+#   python -m sts.cli seeds --config configs/d1_image_only.yaml \
+#       --output-dir outputs/d1_image_only/seeds
+# The paths are where tsubame/job_d1.sh writes by default (full_seed<N> with
+# STS_IMAGE_SEED=N); change one if that run went elsewhere.
+# -----------------------------------------------------------------------------
+seeds:
+  runs:                                       # image seed -> that seed's finished run
+    0: outputs/d1_image_only/full             # the original D1 run
+    1: outputs/d1_image_only/full_seed1
+    2: outputs/d1_image_only/full_seed2
+    3: outputs/d1_image_only/full_seed3
+    4: outputs/d1_image_only/full_seed4
+  references:                                 # per scorer, the text-only run it is set against
+    d1-jina-v5-omni-small: {output_dir: outputs/text_only, model: jina-v5-omni-small}   # A0
+    d1-qwen3.5-35b-a3b:    {output_dir: outputs/llm_judge/full, model: qwen3.5-35b-a3b}  # B1
+  bootstrap: 1000                             # paired resamples per difference
+  dispersion_bins: 5                          # equal-count bins of the across-seed sd
 
 metrics:
   bootstrap: 0

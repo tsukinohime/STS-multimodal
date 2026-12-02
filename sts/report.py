@@ -172,6 +172,10 @@ def build_markdown_summary(
     method: str = "embedding",
 ) -> str:
     manifest = manifest or {}
+    # The run's own generator settings, not this command's: a report may be rebuilt without --image-seed.
+    generator = {**({"seed": config.images.generator.seed, "seed_policy": config.images.generator.seed_policy}
+                    if config.images.generator is not None else {}),
+                 **(((manifest.get("config") or {}).get("images") or {}).get("generator") or {})}
     resolved = manifest.get("resolved", {})
     hardware = manifest.get("hardware", {})
     versions = manifest.get("versions", {})
@@ -198,6 +202,8 @@ def build_markdown_summary(
         f"- **Device / dtype**: {resolved.get('device', '?')} / {resolved.get('dtype', '?')}",
         f"- **Batch size / max_length**: {resolved.get('batch_size', '?')} / {resolved.get('max_length', '?')}",
         f"- **Seed**: {manifest.get('seed', '?')}",
+        *([f"- **Image seed**: {generator.get('seed', '?')} (seed_policy {generator.get('seed_policy', '?')})"]
+          if config.images.generator is not None and config.uses_images else []),
         f"- **Hardware**: {hardware.get('gpu_name', hardware.get('machine', '?'))} on {hardware.get('platform', '?')}",
         f"- **torch / transformers**: {versions.get('torch', '?')} / {versions.get('transformers', '?')}",
         f"- **Git**: {(manifest.get('git') or {}).get('commit', '?')}"

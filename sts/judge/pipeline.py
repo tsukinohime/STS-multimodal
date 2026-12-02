@@ -45,7 +45,7 @@ from ..cache import EmbeddingCache
 from ..config import ExperimentConfig, JudgeSpec, get_logger, reads_images, resolve_device, resolve_dtype
 from ..data import STSDataset, load_dataset
 from ..images.store import ImageStore, open_image_store
-from ..manifest import Manifest
+from ..manifest import Manifest, check_image_provenance
 from ..metrics import compute_correlations
 from ..pipeline import RunPaths, metric_rows, set_global_seed
 from .mismatch import DonorAssignment, assign_donors
@@ -388,6 +388,7 @@ def dump_prompt(
 def run_judge_experiment(config: ExperimentConfig) -> pd.DataFrame:
     """Every enabled (judge, dataset) combination. Returns metric rows."""
     set_global_seed(config.runtime.seed)
+    check_image_provenance(config)
     paths = RunPaths(config.output_dir)
     paths.ensure()
 

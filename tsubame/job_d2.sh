@@ -6,6 +6,10 @@
 #   qsub -g <group> -l <cpu resource>=1 -v STS_PYTHON=...,STS_IMAGE_DIR=<store> tsubame/job_d2.sh report full
 # The images are D1's: pass the STS_IMAGE_DIR the D1 jobs used. Once D1's
 # imagine has covered the datasets, D2 needs no imagine stage at all.
+# Another image seed (k-seed runs): judge and report with STS_IMAGE_SEED=N in
+# -v, once D1's imagine has made that seed's images, written to
+# <output root>/full_seedN; then, CPU only,
+#   qsub -g <group> -l <cpu resource>=1 -v STS_PYTHON=... tsubame/job_d2.sh seeds
 # STS_PYTHON selects an already prepared interpreter. When omitted, use the
 # existing tsubame/activate_env.sh and its env.sh configuration instead.
 #$ -cwd
@@ -18,6 +22,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: qsub -g <group> -l <resource>=<count> [qsub options] tsubame/job_d2.sh STAGE [smoke [N] | full]
+       qsub -g <group> -l <cpu resource>=1 [qsub options] tsubame/job_d2.sh seeds
 
 Stages (each resumable; resubmit the same command to continue):
   imagine  Generate the images still missing from the image store with
@@ -26,6 +31,9 @@ Stages (each resumable; resubmit the same command to continue):
   judge    Qwen3.5-35B-A3B shown the sentence pair and its two generated
            images. GPU, a whole H100 (bf16 ~70 GB).
   report   Rebuild the summary from the judge's predictions. CPU only.
+  seeds    `sts.cli seeds`: the full runs of every image seed listed under
+           `seeds:` in the config, side by side, into <output root>/seeds/.
+           Takes no mode; reads finished runs only. CPU only.
 
 Modes:
   smoke [N]  N pairs per dataset (default 32). imagine writes into the shared
@@ -43,6 +51,12 @@ Optional environment variables (pass with qsub -v):
   STS_D2_OUTPUT_ROOT  Output parent (default: outputs/d2_text_image in the repo).
   STS_IMAGE_DIR       Image store (default: .cache/images in the repo). Use the
                       same directory as the D1 jobs: D2 reads D1's images.
+  STS_IMAGE_SEED      Image seed N for imagine/judge/report (default: the
+                      config's, 0): reads D1's seed-N store under STS_IMAGE_DIR,
+                      keeps caches of its own, and writes to
+                      <output root>/{full,smoke_M}_seedN. Keep it identical
+                      across a seed's stages. Leave it unset for seed 0: that
+                      run is <output root>/full.
   STS_D2_CACHE_DIR    Judgment cache (default: .cache/d2 in the repo).
   STS_D2_DATASETS     Space-separated subset of the config's datasets, to split
                       one stage over several concurrent jobs, e.g.
@@ -54,12 +68,16 @@ EOF
 
 d2_stage="${1:-}"
 case "$d2_stage" in
-  imagine|judge|report) ;;
+  imagine|judge|report|seeds) ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
 
-d2_mode="${2:-smoke}"
+if [[ "$d2_stage" == seeds ]]; then
+  d2_mode="${2:-full}"
+else
+  d2_mode="${2:-smoke}"
+fi
 case "$d2_mode" in
   smoke)
     d2_limit="${3:-32}"
@@ -81,6 +99,23 @@ case "$d2_mode" in
     exit 2
     ;;
 esac
+
+d2_seed="${STS_IMAGE_SEED:-}"
+if [[ "$d2_stage" == seeds ]]; then
+  if [[ "$d2_mode" != full ]]; then
+    echo "[error] seeds reads the full runs listed under seeds: in the config; use: job_d2.sh seeds" >&2
+    exit 2
+  fi
+  d2_output_name="seeds"
+  d2_seed=""
+elif [[ -n "$d2_seed" ]]; then
+  if [[ ! "$d2_seed" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "[error] STS_IMAGE_SEED must be a non-negative integer, got '$d2_seed'" >&2
+    exit 2
+  fi
+  # Another image seed reads its own image store and caches: give it its own outputs too.
+  d2_output_name+="_seed$d2_seed"
+fi
 
 # Grid Engine spools the script away from the repository, so do not infer the
 # repository from BASH_SOURCE. Submit from the repo root or pass STS_REPO.
@@ -126,9 +161,9 @@ trap 'd2_status=$?; echo "[job] finished with status $d2_status at $(date +%Y-%m
 
 echo "[job] id=${JOB_ID:-manual} stage=$d2_stage mode=$d2_mode host=$(hostname)"
 echo "[job] python=$d2_python config=$d2_config"
-echo "[job] output=$d2_output images=$d2_images cache=$d2_cache"
+echo "[job] output=$d2_output images=$d2_images${d2_seed:+ image_seed=$d2_seed} cache=$d2_cache"
 
-if [[ "$d2_stage" != report ]]; then
+if [[ "$d2_stage" != report && "$d2_stage" != seeds ]]; then
   # Report the CUDA device visible to this process (a MIG slice included).
   "$d2_python" - <<'PYTHON'
 import torch
@@ -146,6 +181,9 @@ d2_command=(
   --output-dir "$d2_output"
   --image-dir "$d2_images"
 )
+if [[ -n "$d2_seed" ]]; then
+  d2_command+=(--image-seed "$d2_seed")
+fi
 case "$d2_stage" in
   imagine)
     d2_command+=(--device cuda --run-tag "${JOB_ID:-manual}")
@@ -166,7 +204,7 @@ if [[ "$d2_mode" == smoke ]]; then
   if [[ "$d2_stage" == judge ]]; then
     d2_command+=(--no-resume --no-cache)
   fi
-elif [[ "$d2_stage" != report ]]; then
+elif [[ "$d2_stage" != report && "$d2_stage" != seeds ]]; then
   # --limit 0 means no subsampling, even if the YAML has a leftover limit.
   d2_command+=(--limit 0)
 fi

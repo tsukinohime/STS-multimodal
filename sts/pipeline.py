@@ -29,7 +29,7 @@ from .cache import EmbeddingCache
 from .config import ExperimentConfig, ModelSpec, get_logger, resolve_device, resolve_dtype
 from .data import STSDataset, load_dataset
 from .images.store import ImageStore, open_image_store
-from .manifest import Manifest
+from .manifest import Manifest, check_image_provenance
 from .metrics import compute_correlations
 from .models.base import TextEncoder, build_encoder
 from .similarity import paired_cosine_similarity
@@ -233,6 +233,7 @@ def metric_rows(
 def run_experiment(config: ExperimentConfig) -> pd.DataFrame:
     """Execute every enabled (model, dataset) combination. Returns metric rows."""
     set_global_seed(config.runtime.seed)
+    check_image_provenance(config)
     paths = RunPaths(config.output_dir)
     paths.ensure()
 

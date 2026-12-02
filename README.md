@@ -546,6 +546,79 @@ sampling method.
 On TSUBAME, `tsubame/job_e2.sh` runs each stage as its own job; see
 [tsubame/README.md](tsubame/README.md#condition-e2-sentence-pair--mismatched-images).
 
+## Image seeds (k = 5): D1 and D2 over five generation seeds
+
+Every image of a run comes from one seed (`seed_policy: shared`), so each D1 or
+D2 result is one draw of the generation noise. The k-seed runs repeat D1 and D2
+under seeds 1–4 (seed 0 is the original run) and set the five runs side by side.
+Three questions: does a conclusion depend on the seed? How useful are the images
+once the generation noise is averaged out? Does a pair's spread over seeds show
+where its images are unreliable?
+
+```bash
+# per extra seed N (1-4): the same stages, another image store and output directory
+python -m sts.cli imagine --config configs/d1_image_only.yaml --image-seed N --output-dir outputs/d1_image_only/full_seedN
+python -m sts.cli run     --config configs/d1_image_only.yaml --image-seed N --output-dir outputs/d1_image_only/full_seedN
+python -m sts.cli judge   --config configs/d1_image_only.yaml --image-seed N --output-dir outputs/d1_image_only/full_seedN
+python -m sts.cli judge   --config configs/d2_text_image.yaml --image-seed N --output-dir outputs/d2_text_image/full_seedN
+# then, CPU only: each config's five runs together
+python -m sts.cli seeds   --config configs/d1_image_only.yaml --output-dir outputs/d1_image_only/seeds
+python -m sts.cli seeds   --config configs/d2_text_image.yaml --output-dir outputs/d2_text_image/seeds
+```
+
+**`--image-seed N`** (every command takes it) overrides `images.generator.seed`.
+The seed is part of the image store's fingerprint, so seed N gets a store of its
+own under the same `--image-dir` (~30 GB for the full run). Every image cache
+(jina image embeddings, D1 and D2 judgments) carries the store's hash, so nothing
+mixes with seed 0's. D2's images block is D1's, so D2 under seed N reads D1's
+seed-N store. Give each seed its own `--output-dir`: resume reuses whatever
+predictions an output directory already holds, so `run` and `judge` refuse to
+resume into a directory whose manifests record another image seed or store. The
+summary names the image seed the run used.
+
+**`seeds`** ([sts/seeds.py](sts/seeds.py), CPU, a few minutes) reads the finished
+runs listed under `seeds:` in the config: image seed → output directory, by
+default the TSUBAME jobs' `full`, `full_seed1` … `full_seed4`. It covers every
+enabled model and judge. Before writing anything it checks that the runs scored
+the same pairs and that each drew its images from its seed: judge predictions
+name their image store, and every manifest records its generator seed. All
+numbers use the pairs every seed, and the reference, scored.
+`seeds.md` has, per scorer:
+
+| table | contents |
+|---|---|
+| per seed | Spearman / Pearson of each seed's run, mean ± sd over the seeds, range. The macro average is taken per seed, then summarised |
+| averaging the seeds' scores | ρ of the per-pair mean over m seeds, averaged over every m-subset (m = 1…5); the 5-seed gain over one seed, with a paired-bootstrap CI; agreement R, the mean correlation between two seeds' scores; k → ∞ = 1 seed / √R, what the average of infinitely many seeds would reach. For Pearson that is the limit of r_m = r_1·√(m / (1 + (m − 1)R)), which holds exactly when the seeds' score spreads are equal (independent seeds, up to sampling error); for Spearman it is an approximation. Its ± is the leave-one-seed-out (jackknife) SE: the uncertainty of having only 5 seeds, not of the pairs |
+| against the reference | each seed's Δ to the text-only run (`seeds.references`: A0 for the jina image cosine, B1 for the judges), the sd of Δ, how many seeds are positive, Δ for one seed and for the 5-seed average (each with a CI), and Δ for k → ∞ (± its SE) |
+| dispersion | per pair, the sd of its score over the 5 seeds. A bounded scale (a judge's) shrinks sd toward its ends whatever the generator does, so raw sd partly says where the pair's score sits: "level → sd" is the Spearman between sd and the median sd of the pair's score decile. sd\* ranks a pair's sd among the pairs of its decile (5-seed score) and keeps only what the score level does not say. Reported: Spearman of sd with gold; of sd\*, and of raw sd, with the 5-seed score's absolute rank error minus the reference's (and of sd\* with the rank error itself). Then the pairs in 5 equal-count bins of sd\*, so every bin holds every score level alike, and by category (SICK NLI label, CxC sampling method, with the mean sd\*), each with the within-group ρ and the mean absolute rank error of the 5-seed score and of the reference |
+
+`seeds.csv` and `seeds_dispersion.csv` hold every number, Pearson included;
+`seeds.json` lists the sources and their sha256. `predictions/<key>-k5/<dataset>.csv`
+is the 5-seed mean per pair in the usual schema, plus `score_sd`, `n_seeds` and
+each seed's score. `breakdown` (`--baseline outputs/d1_image_only/seeds`) and
+`fuse` (a source with `model: d1-qwen3.5-35b-a3b-k5`) read it like any run.
+
+How to read it:
+
+* A difference smaller than the per-seed range, or a Δ against the reference
+  whose sign changes between seeds, depends on the seed.
+* The gain of 5 seeds over 1 is what averaging the image noise buys, measured;
+  k → ∞ extrapolates it from R. An R near 1 leaves little noise to average out.
+* Suppose the Δ against the reference falls, and the Δ rank error rises, from
+  the lowest-sd\* bin to the highest (ρ(sd\*, rank error − reference's) > 0).
+  Then the images help least where the generator is least consistent for that
+  score level, and the sd is a candidate per-pair weight for the image score.
+  If only the raw-sd column shows it, the signal is the score level, which a
+  single run already has.
+* Bins of sd (not sd\*) would mostly sort pairs by how far their score is from
+  the ends of a judge's scale; and the per-seed ρ inside sd bins would be biased
+  by construction (the bins are cut from those seeds' disagreement), which is
+  why the bin table shows the 5-seed score only.
+
+On TSUBAME, `STS_IMAGE_SEED=N` makes `job_d1.sh` and `job_d2.sh` run any stage
+under seed N into `<output root>/full_seedN`, and their `seeds` stage runs the
+aggregation; see [tsubame/README.md](tsubame/README.md#image-seeds-k--5).
+
 ## Late fusion (LF): weighing text against images
 
 Per pair, `fused = α · norm(text score) + (1 − α) · norm(image score)`, read from
@@ -738,6 +811,7 @@ sts/
   breakdown.py     results by SICK NLI label / CxC sampling_method, from predictions on disk
   fusion.py        late fusion (`fuse`): alpha * text + (1 - alpha) * image over finished runs' predictions
   comparison.py    `compare`: a judge run vs the runs it controls for (E2 vs D2, B1), paired bootstrap
+  seeds.py         `seeds`: one config's runs under k image seeds, per seed, averaged, and the per-pair sd
   cli.py           command-line entry point
   judge/           LLM-as-judge: prompts.py (specs + hashes; text v1, image-v1,
                    text-image-v1), scorer.py (next-token expectation), vlm.py

@@ -6,6 +6,9 @@
 #   qsub -g <group> -l <resource>=<count> -l h_rt=4:00:00 -hold_jid <imagine id> -v STS_PYTHON=... tsubame/job_d1.sh embed full
 #   qsub -g <group> -l <resource>=<count> -l h_rt=12:00:00 -hold_jid <imagine id> -v STS_PYTHON=... tsubame/job_d1.sh judge full
 #   qsub -g <group> -l <cpu resource>=1 -v STS_PYTHON=... tsubame/job_d1.sh report full
+# Another image seed (k-seed runs): the same stages with STS_IMAGE_SEED=N in -v,
+# written to <output root>/full_seedN (or smoke_M_seedN); then, CPU only,
+#   qsub -g <group> -l <cpu resource>=1 -v STS_PYTHON=... tsubame/job_d1.sh seeds
 # STS_PYTHON selects an already prepared interpreter. When omitted, use the
 # existing tsubame/activate_env.sh and its env.sh configuration instead.
 #$ -cwd
@@ -18,6 +21,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: qsub -g <group> -l <resource>=<count> [qsub options] tsubame/job_d1.sh STAGE [smoke [N] | full]
+       qsub -g <group> -l <cpu resource>=1 [qsub options] tsubame/job_d1.sh seeds
 
 Stages (each resumable; resubmit the same command to continue):
   imagine  Generate one image per unique sentence with FLUX.2 [klein] into the
@@ -26,6 +30,9 @@ Stages (each resumable; resubmit the same command to continue):
   embed    jina-v5-omni cosine between the two generated images. GPU, small.
   judge    Qwen3.5-35B-A3B shown the two images. GPU, a whole H100 (bf16 ~70 GB).
   report   Merge the embed and judge results into one summary. CPU only.
+  seeds    `sts.cli seeds`: the full runs of every image seed listed under
+           `seeds:` in the config, side by side, into <output root>/seeds/.
+           Takes no mode; reads finished runs only. CPU only.
 
 Modes:
   smoke [N]  N pairs per dataset (default 32). imagine writes into the shared
@@ -44,6 +51,12 @@ Optional environment variables (pass with qsub -v):
   STS_D1_OUTPUT_ROOT  Output parent (default: outputs/d1_image_only in the repo).
   STS_IMAGE_DIR       Image store (default: .cache/images in the repo). Put it
                       on group storage: the full run is ~60k images.
+  STS_IMAGE_SEED      Image seed N for imagine/embed/judge/report (default: the
+                      config's, 0). Each seed has its own store under
+                      STS_IMAGE_DIR (~30 GB full) and its own caches, and writes
+                      to <output root>/{full,smoke_M}_seedN. Keep it identical
+                      across a seed's stages. Leave it unset for seed 0: that
+                      run is <output root>/full.
   STS_D1_CACHE_DIR    Embedding/judgment cache (default: .cache/d1 in the repo).
   STS_D1_DATASETS     Space-separated subset of the config's datasets, to split
                       one stage over several concurrent jobs, e.g.
@@ -56,12 +69,16 @@ EOF
 
 d1_stage="${1:-}"
 case "$d1_stage" in
-  imagine|embed|judge|report) ;;
+  imagine|embed|judge|report|seeds) ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
 
-d1_mode="${2:-smoke}"
+if [[ "$d1_stage" == seeds ]]; then
+  d1_mode="${2:-full}"
+else
+  d1_mode="${2:-smoke}"
+fi
 case "$d1_mode" in
   smoke)
     d1_limit="${3:-32}"
@@ -83,6 +100,23 @@ case "$d1_mode" in
     exit 2
     ;;
 esac
+
+d1_seed="${STS_IMAGE_SEED:-}"
+if [[ "$d1_stage" == seeds ]]; then
+  if [[ "$d1_mode" != full ]]; then
+    echo "[error] seeds reads the full runs listed under seeds: in the config; use: job_d1.sh seeds" >&2
+    exit 2
+  fi
+  d1_output_name="seeds"
+  d1_seed=""
+elif [[ -n "$d1_seed" ]]; then
+  if [[ ! "$d1_seed" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "[error] STS_IMAGE_SEED must be a non-negative integer, got '$d1_seed'" >&2
+    exit 2
+  fi
+  # Another image seed reads its own image store and caches: give it its own outputs too.
+  d1_output_name+="_seed$d1_seed"
+fi
 
 # Grid Engine spools the script away from the repository, so do not infer the
 # repository from BASH_SOURCE. Submit from the repo root or pass STS_REPO.
@@ -128,9 +162,9 @@ trap 'd1_status=$?; echo "[job] finished with status $d1_status at $(date +%Y-%m
 
 echo "[job] id=${JOB_ID:-manual} stage=$d1_stage mode=$d1_mode host=$(hostname)"
 echo "[job] python=$d1_python config=$d1_config"
-echo "[job] output=$d1_output images=$d1_images cache=$d1_cache"
+echo "[job] output=$d1_output images=$d1_images${d1_seed:+ image_seed=$d1_seed} cache=$d1_cache"
 
-if [[ "$d1_stage" != report ]]; then
+if [[ "$d1_stage" != report && "$d1_stage" != seeds ]]; then
   # Report the CUDA device visible to this process (a MIG slice included).
   "$d1_python" - <<'PYTHON'
 import torch
@@ -147,6 +181,7 @@ case "$d1_stage" in
   embed)   d1_subcommand=run ;;
   judge)   d1_subcommand=judge ;;
   report)  d1_subcommand=report ;;
+  seeds)   d1_subcommand=seeds ;;
 esac
 
 d1_command=(
@@ -155,6 +190,9 @@ d1_command=(
   --output-dir "$d1_output"
   --image-dir "$d1_images"
 )
+if [[ -n "$d1_seed" ]]; then
+  d1_command+=(--image-seed "$d1_seed")
+fi
 case "$d1_stage" in
   imagine)
     d1_command+=(--device cuda --run-tag "${JOB_ID:-manual}")
@@ -175,7 +213,7 @@ if [[ "$d1_mode" == smoke ]]; then
   if [[ "$d1_stage" == embed || "$d1_stage" == judge ]]; then
     d1_command+=(--no-resume --no-cache)
   fi
-elif [[ "$d1_stage" != report ]]; then
+elif [[ "$d1_stage" != report && "$d1_stage" != seeds ]]; then
   # --limit 0 means no subsampling, even if the YAML has a leftover limit.
   d1_command+=(--limit 0)
 fi

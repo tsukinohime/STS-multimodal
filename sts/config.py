@@ -463,6 +463,49 @@ def _parse_comparison(raw: Dict[str, Any], base: Path) -> ComparisonConfig:
 
 
 @dataclass
+class SeedsConfig:
+    """Finished runs of one config that differ only in the image seed (``sts.cli seeds``, no model).
+
+    ``runs`` maps each ``images.generator.seed`` to the output directory of the
+    run that used it (``--image-seed``). ``references`` optionally names, per
+    scorer key, the text-only run it is set against (D1 jina -> A0, judges -> B1).
+    """
+
+    runs: Dict[int, Path]
+    references: Dict[str, FusionSource] = field(default_factory=dict)
+    bootstrap: int = 1000             # paired resamples per difference
+    dispersion_bins: int = 5          # equal-count bins of the across-seed sd
+
+
+def _parse_seeds(raw: Dict[str, Any], base: Path) -> SeedsConfig:
+    raw = dict(raw)
+    unknown = set(raw) - set(SeedsConfig.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"seeds: unknown keys {sorted(unknown)}")
+    runs: Dict[int, Path] = {}
+    for seed, output_dir in (raw.pop("runs", None) or {}).items():
+        try:
+            seed = int(seed)
+        except (TypeError, ValueError):
+            raise ValueError(f"seeds.runs: {seed!r} is not an image seed (a non-negative integer)") from None
+        if seed < 0 or seed in runs:
+            raise ValueError(f"seeds.runs: image seed {seed} is negative or listed twice")
+        runs[seed] = _expand(output_dir, base)
+    if len(runs) < 2:
+        raise ValueError("seeds.runs needs at least two runs (image seed -> output_dir)")
+    if len(set(runs.values())) != len(runs):
+        raise ValueError("seeds.runs: two seeds name the same output_dir")
+    references = {str(key): _parse_source(source, base, f"seeds.references.{key}")
+                  for key, source in (raw.pop("references", None) or {}).items()}
+    seeds = SeedsConfig(runs=dict(sorted(runs.items())), references=references, **raw)
+    if not (isinstance(seeds.bootstrap, int) and seeds.bootstrap >= 0):
+        raise ValueError("seeds.bootstrap must be a non-negative integer")
+    if not (isinstance(seeds.dispersion_bins, int) and seeds.dispersion_bins >= 2):
+        raise ValueError("seeds.dispersion_bins must be an integer >= 2")
+    return seeds
+
+
+@dataclass
 class MetricsConfig:
     bootstrap: int = 0          # 0 disables; 1000 gives the pair-level 95% CI
     bootstrap_seed: int = 12345
@@ -492,6 +535,8 @@ class ExperimentConfig:
     fusion: Optional[FusionConfig] = None
     #: Runs the judges are compared with by ``sts.cli compare`` (E2: D2 and B1).
     comparison: Optional[ComparisonConfig] = None
+    #: This config's runs under several image seeds, aggregated by ``sts.cli seeds``.
+    seeds: Optional[SeedsConfig] = None
     #: Experimental condition this config implements (e.g. "D1"); selects the
     #: method paragraph of the summary. Empty for the text-only baselines.
     condition: str = ""
@@ -574,6 +619,7 @@ def load_config(path: str | Path, overrides: Optional[Dict[str, Any]] = None) ->
     images_raw = dict(raw.get("images", {}) or {})
     fusion_raw = raw.get("fusion")
     comparison_raw = raw.get("comparison")
+    seeds_raw = raw.get("seeds")
 
     data = DataPaths(
         root=_expand(data_raw.get("root", REPO_ROOT / "data" / "raw"), base),
@@ -659,6 +705,7 @@ def load_config(path: str | Path, overrides: Optional[Dict[str, Any]] = None) ->
         images=images,
         fusion=fusion,
         comparison=_parse_comparison(comparison_raw, base) if comparison_raw else None,
+        seeds=_parse_seeds(seeds_raw, base) if seeds_raw else None,
         condition=str(experiment.get("condition", "") or ""),
         source_path=path,
     )
@@ -677,6 +724,14 @@ def load_config(path: str | Path, overrides: Optional[Dict[str, Any]] = None) ->
             config.output_dir = Path(value)
         elif field_name == "image_dir":
             config.images = replace(config.images, store_dir=Path(value))
+        elif field_name == "image_seed":
+            # The seed is part of the store's fingerprint: another seed reads and
+            # writes a store of its own, and every image cache follows the store.
+            if config.images.generator is None:
+                raise ValueError(f"--image-seed: {path.name} has no images.generator section")
+            if int(value) < 0:
+                raise ValueError("--image-seed must be a non-negative integer")
+            config.images = replace(config.images, generator=replace(config.images.generator, seed=int(value)))
         elif field_name == "run_tag":
             config.run_tag = str(value)
         elif field_name == "data_root":
